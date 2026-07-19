@@ -17,7 +17,7 @@ from sentence_transformers import SentenceTransformer
 import faiss
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, origins="*", supports_credentials=True)
 
 # ====================== 基础配置 ======================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -469,7 +469,7 @@ def save_message():
     return jsonify(result.data[0])
 
 
-# ====================== AI 聊天接口 ======================
+# ====================== AI 聊天接口（修复版） ======================
 @app.route("/api/chat", methods=["POST"])
 def chat_with_ai():
     supabase = supabase_client()
@@ -479,7 +479,24 @@ def chat_with_ai():
         return jsonify({"error": "缺少 message 或 chat_id 字段"}), 400
 
     try:
-        search_results = vector_search(data["message"], topk=3)
+        user_query = data["message"]
+        chat_id = data["chat_id"]
+
+        # 1. 检查会话是否存在
+        chat_exist = supabase.table("chats").select("id").eq("id", chat_id).execute()
+        if not chat_exist.data:
+            # 会话不存在 → 创建新会话（id由数据库自增）
+            new_chat = supabase.table("chats").insert({
+                "title": user_query[:20]
+            }).execute()
+            if not new_chat.data:
+                raise Exception("创建会话失败")
+            # 取出新生成的id
+            chat_id = new_chat.data[0]["id"]
+        # 若会话存在，则沿用原chat_id
+
+        # 2. 向量检索
+        search_results = vector_search(user_query, topk=3)
         knowledge_text = "\n\n".join([item["text"] for item in search_results])
         sources = list(dict.fromkeys([item["source"] for item in search_results]))
 
@@ -489,96 +506,45 @@ def chat_with_ai():
             print(f"[{i+1}] 相似度 {item['score']:.3f} | 来源：{item['source']}")
         print("====================")
 
-        # 处理知识库为空的提示词Bug
+        # 3. 构建Prompt
         if knowledge_text.strip():
             prompt = f"""
 以下是知识库：
-
 {knowledge_text}
-
-请严格依据知识库回答。
-
-问题：
-
-{data["message"]}
+请严格依据知识库内容回答用户问题，不要编造知识库不存在的信息。
+用户问题：{user_query}
 """
         else:
             prompt = f"""
-知识库为空。
-
-请直接回答：
-
-知识库中暂无相关内容。
-
-问题：
-
-{data["message"]}
+当前知识库无任何内容，直接告知用户「知识库中暂无相关内容」，不要额外拓展。
+用户问题：{user_query}
 """
 
-        response = ollama.chat(
+        # 4. 调用Ollama
+        ollama_resp = ollama.chat(
             model="deepseek-r1:7b",
             messages=[
                 {
                     "role": "system",
-                    "content": """你是严谨的知识库问答助手。
-
-只能依据知识库回答。
-
-如果知识库没有内容，就回答：
-
-知识库中暂无相关内容。
-"""
+                    "content": "你是严谨的知识库问答助手，仅能使用提供的知识库内容作答，无知识库内容就统一回复：知识库中暂无相关内容。"
                 },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            stream=False
+                {"role": "user", "content": prompt}
+            ]
         )
+        reply = ollama_resp["message"]["content"]
 
-        print("=" * 80)
-        print("OLLAMA返回类型：", type(response))
-        print("OLLAMA返回原始数据：")
-        print(response)
-        print("=" * 80)
+        # 5. 当前会话第一条消息？更新标题（用最新chat_id）
+        msg_count = supabase.table("messages").select("id").eq("chat_id", chat_id).execute()
+        if len(msg_count.data) == 0:
+            supabase.table("chats").update({
+                "title": user_query[:20]
+            }).eq("id", chat_id).execute()
 
-        # ========= 兼容所有 ollama 版本 =========
-        try:
-            if isinstance(response, dict):
-                reply = response["message"]["content"]
-            else:
-                reply = response.message.content
-        except Exception:
-            try:
-                reply = response["message"]["content"]
-            except Exception:
-                reply = str(response)
-
-        print("AI回复：")
-        print(reply)
-
-        chat_id = data["chat_id"]
-
-chat_exist = supabase.table("chats").select("id").eq("id", chat_id).execute()
-if not chat_exist.data:
-    supabase.table("chats").insert({"title": data["message"][:20]}).eq("id", chat_id).execute()
-        count = (
-            supabase.table("messages")
-            .select("id")
-            .eq("chat_id", chat_id)
-            .execute()
-        )
-
-        if len(count.data) == 0:
-            title = data["message"][:20]
-            supabase.table("chats").update({"title": title}).eq("id", chat_id).execute()
-
-        # 插入消息移除 sources 字段，避免表不存在字段报错
+        # 6. 保存用户消息和AI回复
         supabase.table("messages").insert({
             "chat_id": chat_id,
             "role": "user",
-            "content": data["message"]
+            "content": user_query
         }).execute()
 
         supabase.table("messages").insert({
@@ -587,19 +553,17 @@ if not chat_exist.data:
             "content": reply
         }).execute()
 
-        # 返回依然携带 sources 给前端展示
+        # 7. 返回结果（包含最新chat_id，供前端更新）
         return jsonify({
             "reply": reply,
-            "sources": sources
+            "sources": sources,
+            "chat_id": chat_id
         })
 
     except Exception as e:
-        # 完整打印堆栈，方便定位报错
         import traceback
         traceback.print_exc()
-        return jsonify({
-            "error": str(e)
-        }), 500
+        return jsonify({"error": f"AI对话失败：{str(e)}"}), 500
 
 
 # ====================== 文件上传接口 ======================
@@ -730,7 +694,7 @@ if __name__ == "__main__":
     print("=" * 50 + "\n")
 
     app.run(
-        host="127.0.0.1",
+        host="0.0.0.0",
         port=5000,
         debug=True,
         use_reloader=False
